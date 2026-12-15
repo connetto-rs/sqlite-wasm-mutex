@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  workers:
+    name: Workers sharing memory (${{ matrix.backend || 'sqlite3' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ["", sqlite3mc, sqlcipher]
+    env:
+      BACKEND: ${{ matrix.backend }}
+      CFLAGS_wasm32_unknown_unknown: -matomics -mbulk-memory
+      WASM_BINDGEN_USE_BROWSER: 1
+      RUSTFLAGS: >-
+        -Ctarget-feature=+atomics
+        -Clink-args=--shared-memory
+        -Clink-args=--max-memory=1073741824
+        -Clink-args=--import-memory
+        -Clink-args=--export=__wasm_init_tls
+        -Clink-args=--export=__tls_size
+        -Clink-args=--export=__tls_align
+        -Clink-args=--export=__tls_base
+        -Clink-args=--export=__heap_base
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly
+          components: rust-src, clippy
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: Clippy
+        run: cargo clippy --all-targets --target wasm32-unknown-unknown --features "$BACKEND" -Z build-std=panic_abort,std -- -D warnings
+      - name: Test
+        run: wasm-pack test --release --chrome --headless --features "$BACKEND" -Z build-std=panic_abort,std
+
+  unshared:
+    name: Unshared memory on stable
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: Clippy
+        run: cargo clippy --all-targets --target wasm32-unknown-unknown -- -D warnings
+      - name: Test
+        run: wasm-pack test --release --chrome --headless --test fallback
+      - name: Document
+        run: cargo doc --no-deps --target wasm32-unknown-unknown
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.82"
+          targets: wasm32-unknown-unknown
+      - name: Build
+        run: cargo build --target wasm32-unknown-unknown
+
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Format
+        run: cargo fmt --all -- --check
