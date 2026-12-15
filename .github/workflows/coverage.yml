@@ -1,0 +1,94 @@
+name: Coverage
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # minicov 0.3.8, pinned by wasm-bindgen-test, writes profiles that only LLVM 22 reads.
+  RUSTUP_TOOLCHAIN: nightly-2026-02-18
+
+jobs:
+  coverage:
+    name: Coverage (${{ matrix.memory }} memory)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - memory: shared
+            tests: ""
+          - memory: unshared
+            tests: --test fallback
+    env:
+      MEMORY: ${{ matrix.memory }}
+      TESTS: ${{ matrix.tests }}
+      COVERAGE_FLAGS: >-
+        -Cinstrument-coverage
+        -Zno-profiler-runtime
+        -Clink-args=--no-gc-sections
+        --cfg=wasm_bindgen_unstable_test_coverage
+      SHARED_MEMORY_FLAGS: >-
+        -Ctarget-feature=+atomics
+        -Clink-args=--shared-memory
+        -Clink-args=--max-memory=1073741824
+        -Clink-args=--import-memory
+        -Clink-args=--export=__wasm_init_tls
+        -Clink-args=--export=__tls_size
+        -Clink-args=--export=__tls_align
+        -Clink-args=--export=__tls_base
+        -Clink-args=--export=__heap_base
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: rust-src, llvm-tools-preview
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-llvm-cov
+      - name: Configure the lane
+        run: |
+          flags="$COVERAGE_FLAGS"
+          if [ "$MEMORY" = shared ]; then
+            flags="$flags $SHARED_MEMORY_FLAGS"
+            echo "BUILD_STD=-Zbuild-std=panic_abort,std" >> "$GITHUB_ENV"
+            echo "CFLAGS_wasm32_unknown_unknown=-matomics -mbulk-memory" >> "$GITHUB_ENV"
+          fi
+          echo "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+          echo "CHROMEDRIVER=$CHROMEWEBDRIVER/chromedriver" >> "$GITHUB_ENV"
+      - name: Install the matching wasm-bindgen-test-runner
+        run: |
+          cargo generate-lockfile
+          version=$(cargo pkgid wasm-bindgen | sed 's/.*@//')
+          release="wasm-bindgen-$version-x86_64-unknown-linux-musl"
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$release.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          echo "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$RUNNER_TEMP/$release/wasm-bindgen-test-runner" >> "$GITHUB_ENV"
+      - name: Test with coverage
+        run: |
+          mkdir -p target/coverage
+          cargo llvm-cov test --coverage-target-only --target wasm32-unknown-unknown --release \
+            $BUILD_STD $TESTS --lcov --output-path target/coverage/lcov.info
+      - name: Upload to Codecov
+        if: >-
+          github.event_name == 'push' ||
+          (github.event.pull_request.head.repo.full_name == github.repository &&
+           github.event.pull_request.user.login != 'dependabot[bot]')
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: target/coverage/lcov.info
+          flags: ${{ matrix.memory }}-memory
+          fail_ci_if_error: true
