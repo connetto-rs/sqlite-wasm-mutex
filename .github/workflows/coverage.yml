@@ -71,6 +71,7 @@ jobs:
           echo "CHROMEDRIVER=$CHROMEWEBDRIVER/chromedriver" >> "$GITHUB_ENV"
       - name: Install the matching wasm-bindgen-test-runner
         run: |
+          cargo generate-lockfile
           version=$(cargo pkgid wasm-bindgen | sed 's/.*@//')
           release="wasm-bindgen-$version-x86_64-unknown-linux-musl"
           curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$release.tar.gz" | tar -xz -C "$RUNNER_TEMP"
