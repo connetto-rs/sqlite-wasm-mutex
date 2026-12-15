@@ -1,6 +1,7 @@
 # sqlite-wasm-mutex
 
 [![CI](https://github.com/connetto-rs/sqlite-wasm-mutex/actions/workflows/ci.yml/badge.svg)](https://github.com/connetto-rs/sqlite-wasm-mutex/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/connetto-rs/sqlite-wasm-mutex/graph/badge.svg)](https://codecov.io/gh/connetto-rs/sqlite-wasm-mutex)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/connetto-rs/sqlite-wasm-mutex/blob/main/LICENSE)
 [![crates.io](https://img.shields.io/crates/v/sqlite-wasm-mutex.svg)](https://crates.io/crates/sqlite-wasm-mutex)
 [![docs.rs](https://docs.rs/sqlite-wasm-mutex/badge.svg)](https://docs.rs/sqlite-wasm-mutex)
