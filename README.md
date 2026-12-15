@@ -7,7 +7,7 @@
 
 A recursive SQLite mutex on Wasm atomics, for workers that share one `wasm32-unknown-unknown` module and its memory. Contended mutexes spin, then sleep on threads that may block. The browser main thread never blocks, so it only spins.
 
-The crate declares the SQLite functions it calls and links against whichever SQLite the application builds with `SQLITE_THREADSAFE=1`, such as [`sqlite-wasm-rs`](https://crates.io/crates/sqlite-wasm-rs) with its `threadsafe` feature. Install the mutex on one thread before other workers use SQLite.
+The crate declares the SQLite functions it calls and links against whichever SQLite the application builds with `SQLITE_THREADSAFE=1`, such as [`sqlite-wasm-rs`](https://crates.io/crates/sqlite-wasm-rs) with its `threadsafe` feature. Call `install()` on one thread before any other SQLite call, because the first call that initializes SQLite, such as `sqlite3_open_v2`, fixes the mutex SQLite uses.
 
 ```rust
 use sqlite_wasm_rs as _;
