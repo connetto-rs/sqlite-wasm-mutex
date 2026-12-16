@@ -6,9 +6,11 @@ mod scenarios;
 mod workers;
 
 use scenarios::{init, Connection};
+use sqlite_wasm_mutex::memvfs::{DbTransfer, MemVfsError, MemVfsUtil, VfsFilesManager};
 use sqlite_wasm_rs::{
-    sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_leave, sqlite3_mutex_try,
-    sqlite3_threadsafe, SQLITE_BUSY, SQLITE_MUTEX_STATIC_APP1, SQLITE_OK,
+    sqlite3_close, sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_leave,
+    sqlite3_mutex_try, sqlite3_open_v2, sqlite3_threadsafe, sqlite3_vfs_find, SQLITE_BUSY,
+    SQLITE_CANTOPEN, SQLITE_MUTEX_STATIC_APP1, SQLITE_OK, SQLITE_OPEN_READWRITE,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -114,7 +116,7 @@ async fn workers_share_one_serialized_connection() {
     const UPDATES: usize = 100;
 
     init();
-    // `:memory:` keeps the database off memvfs's files, so only SQLite's own mutexes are exercised.
+    // `:memory:` keeps the database off the VFS's files, so only SQLite's own mutexes are exercised.
     let shared = Arc::new(Connection::open(":memory:"));
     scenarios::create_counter(&shared);
     let workers_shared = shared.clone();
@@ -129,15 +131,141 @@ async fn workers_share_one_serialized_connection() {
     scenarios::assert_counter(&shared, WORKERS * UPDATES);
 }
 
+#[wasm_bindgen_test]
+fn open_reader_blocks_a_writer_until_it_commits() {
+    init();
+    scenarios::open_reader_blocks_a_writer(|| Connection::open("locks.db"));
+}
+
+#[wasm_bindgen_test]
+async fn a_file_exported_on_one_worker_imports_for_another() {
+    init();
+    let source = Connection::open("transfer-source.db");
+    source.exec("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (7);");
+    workers::spawn(vec![workers::task(|| {
+        // SAFETY: `init` registered threadsafe-memvfs, and no thread registers a VFS now.
+        let util = unsafe { MemVfsUtil::get() }.unwrap();
+        let bytes = util.export_db("transfer-source.db").unwrap();
+        util.import_db("transfer-copy.db", &bytes).unwrap();
+    })])
+    .await
+    .unwrap();
+
+    // SAFETY: as on the worker.
+    let util = unsafe { MemVfsUtil::get() }.unwrap();
+    assert!(util.contains("transfer-copy.db").unwrap());
+    assert!(util
+        .names()
+        .unwrap()
+        .iter()
+        .any(|name| name == "transfer-copy.db"));
+    assert!(!util.is_empty().unwrap());
+    let copy = Connection::open("transfer-copy.db");
+    assert_eq!(copy.query_row("SELECT v FROM t"), [7]);
+    drop(copy);
+    assert!(util.remove("transfer-copy.db").unwrap());
+    assert!(!util.remove("transfer-copy.db").unwrap());
+}
+
+#[wasm_bindgen_test]
+fn transfers_refuse_bad_names_and_bytes() {
+    init();
+    // SAFETY: `init` registered threadsafe-memvfs, and no thread registers a VFS now.
+    let util = unsafe { MemVfsUtil::get() }.unwrap();
+    assert!(matches!(
+        util.export_db("transfer-missing.db"),
+        Err(MemVfsError::NotFound(_))
+    ));
+    let existing = Connection::open("transfer-existing.db");
+    existing.exec("CREATE TABLE t(v INTEGER);");
+    let bytes = util.export_db("transfer-existing.db").unwrap();
+    assert!(matches!(
+        util.import_db("", &bytes),
+        Err(MemVfsError::InvalidFilename)
+    ));
+    assert!(matches!(
+        util.import_db("transfer-existing.db", &bytes),
+        Err(MemVfsError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        util.import_db("transfer-garbage.db", &[1; 4096]),
+        Err(MemVfsError::Transfer(_))
+    ));
+    assert!(!util.contains("transfer-garbage.db").unwrap());
+}
+
+#[wasm_bindgen_test]
+fn opening_a_missing_file_without_create_fails() {
+    init();
+    let mut db = std::ptr::null_mut();
+    // SAFETY: both strings are NUL-terminated, and `db` is a valid out pointer.
+    let rc = unsafe {
+        sqlite3_open_v2(
+            c"never-created.db".as_ptr(),
+            &mut db,
+            SQLITE_OPEN_READWRITE,
+            c"threadsafe-memvfs".as_ptr(),
+        )
+    };
+    // SAFETY: SQLite returns a handle to close even when the open fails.
+    unsafe { sqlite3_close(db) };
+    assert_eq!(rc, SQLITE_CANTOPEN);
+}
+
+#[wasm_bindgen_test]
+fn sql_time_reads_the_javascript_clock() {
+    init();
+    let connection = Connection::open("clock.db");
+    let before = js_sys::Date::now();
+    let [in_window] = connection.query_row(&format!(
+        "SELECT unixepoch('subsec') * 1000 BETWEEN {before} AND {}",
+        before + 60_000.0
+    ));
+    assert_eq!(in_window, 1);
+}
+
+#[wasm_bindgen_test]
+fn randomness_fills_requests_beyond_one_web_crypto_call() {
+    const BYTES: usize = 70_000;
+
+    init();
+    // SAFETY: `init` registered threadsafe-memvfs, which stays registered.
+    let vfs = unsafe { sqlite3_vfs_find(c"threadsafe-memvfs".as_ptr()) };
+    let mut bytes = vec![0_u8; BYTES];
+    let requested = i32::try_from(BYTES).unwrap();
+    // SAFETY: `vfs` is live, and `bytes` holds `requested` writable bytes.
+    let written = unsafe { (*vfs).xRandomness.unwrap()(vfs, requested, bytes.as_mut_ptr().cast()) };
+    assert_eq!(written, requested);
+    // Web Crypto serves at most 65,536 bytes a call, so both calls must have filled their part.
+    assert!(bytes[..65_536].iter().any(|&byte| byte != 0));
+    assert!(bytes[65_536..].iter().any(|&byte| byte != 0));
+}
+
+#[wasm_bindgen_test]
+fn a_worker_sleeps_at_least_the_requested_time() {
+    init();
+    // SAFETY: `init` registered threadsafe-memvfs, which stays registered.
+    let vfs = unsafe { sqlite3_vfs_find(c"threadsafe-memvfs".as_ptr()) };
+    let before = js_sys::Date::now();
+    // SAFETY: `vfs` is live.
+    let slept = unsafe { (*vfs).xSleep.unwrap()(vfs, 20_000) };
+    assert_eq!(slept, 20_000);
+    // `Date.now()` truncates to whole milliseconds, so the reading may fall short by one.
+    assert!(js_sys::Date::now() - before >= 19.0);
+}
+
 #[cfg(feature = "sqlite3mc")]
 #[wasm_bindgen_test]
 async fn encrypted_increments_lose_no_update() {
     init();
+    // SAFETY: no connection uses SQLite3MC's VFS list while the wrapper is created.
+    let rc = unsafe { sqlite_wasm_rs::sqlite3mc_vfs_create(c"threadsafe-memvfs".as_ptr(), 0) };
+    assert_eq!(rc, SQLITE_OK);
     scenarios::concurrent_increments(
         || {
-            // The URI routes through SQLite3MC's cipher wrapper around memvfs, which holds the key.
+            // The URI routes through SQLite3MC's cipher wrapper, which holds the key.
             let connection =
-                Connection::open("file:workers-encrypted.db?vfs=multipleciphers-memvfs");
+                Connection::open("file:workers-encrypted.db?vfs=multipleciphers-threadsafe-memvfs");
             connection.exec("PRAGMA key = 'threadsafe passphrase';");
             connection
         },

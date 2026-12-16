@@ -6,8 +6,7 @@ mod scenarios;
 mod workers;
 
 use scenarios::{init, Connection};
-use sqlite_wasm_rs::vfs::memvfs::MemVfsUtil;
-use sqlite_wasm_rs::vfs::transfer::DbTransfer;
+use sqlite_wasm_mutex::memvfs::{DbTransfer, MemVfsUtil};
 use sqlite_wasm_rs::SQLITE_NOTADB;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
@@ -51,6 +50,12 @@ fn keyed_pairs(name: &str, pairs: i64) -> Connection {
 }
 
 #[wasm_bindgen_test]
+fn keyed_reader_blocks_a_writer_until_it_commits() {
+    init();
+    scenarios::open_reader_blocks_a_writer(|| open_keyed("locks.db", KEY));
+}
+
+#[wasm_bindgen_test]
 async fn every_worker_draws_its_own_entropy() {
     const WORKERS: usize = 8;
 
@@ -63,7 +68,7 @@ async fn every_worker_draws_its_own_entropy() {
     })
     .await;
 
-    // SAFETY: SQLite's initialization installed memvfs, and no connection is open.
+    // SAFETY: `init` registered threadsafe-memvfs, and no connection is open.
     let util = unsafe { MemVfsUtil::get() }.unwrap();
     let mut salts: Vec<Vec<u8>> = (0..WORKERS)
         .map(|worker| util.export_db(&format!("entropy-{worker}.db")).unwrap()[..16].to_vec())

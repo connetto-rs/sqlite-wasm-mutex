@@ -19,6 +19,8 @@ sqlcipher = ["sqlite-wasm-rs/sqlcipher"]
 [dependencies]
 wasm-bindgen = { version = "0.2.128", default-features = false }
 js-sys = { version = "0.3.105", default-features = false }
+rsqlite-vfs = "0.2.0"
+thiserror = { version = "2.0.21", default-features = false }
 
 [dev-dependencies]
 sqlite-wasm-rs = { git = "https://github.com/LucaCappelletti94/sqlite-wasm-rs", branch = "feat/memvfs-threadsafe", default-features = false, features = ["bindings", "threadsafe"] }

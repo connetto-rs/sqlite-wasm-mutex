@@ -1,4 +1,4 @@
-//! Serialized connections, workers that start together and concurrency scenarios on one memvfs
+//! Serialized connections, workers that start together and concurrency scenarios on one threadsafe-memvfs
 //! database, shared by the worker suites.
 //!
 //! The including test crate also declares `mod workers`. Scenarios take an `open` function so
@@ -6,8 +6,9 @@
 
 use sqlite_wasm_rs::{
     sqlite3, sqlite3_busy_timeout, sqlite3_close, sqlite3_column_int64, sqlite3_errmsg,
-    sqlite3_exec, sqlite3_finalize, sqlite3_open_v2, sqlite3_prepare_v2, sqlite3_step, SQLITE_DONE,
-    SQLITE_OK, SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_READWRITE, SQLITE_ROW,
+    sqlite3_exec, sqlite3_finalize, sqlite3_open_v2, sqlite3_prepare_v2, sqlite3_step, SQLITE_BUSY,
+    SQLITE_DONE, SQLITE_OK, SQLITE_OPEN_CREATE, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_READWRITE,
+    SQLITE_ROW,
 };
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,7 +23,7 @@ pub fn init() {
     INIT.call_once(|| unsafe { sqlite_wasm_mutex::install() }.unwrap());
 }
 
-/// A connection opened through memvfs, serialized by SQLite so workers may share it.
+/// A connection opened through threadsafe-memvfs, serialized by SQLite so workers may share it.
 pub struct Connection(*mut sqlite3);
 
 // SAFETY: every connection is opened with SQLITE_OPEN_FULLMUTEX, so SQLite serializes all use of it.
@@ -36,12 +37,21 @@ impl Connection {
         let mut db = std::ptr::null_mut();
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
         // SAFETY: both strings are NUL-terminated and outlive the call, and `db` is a valid out pointer.
-        let rc = unsafe { sqlite3_open_v2(name.as_ptr(), &mut db, flags, c"memvfs".as_ptr()) };
+        let rc = unsafe {
+            sqlite3_open_v2(name.as_ptr(), &mut db, flags, c"threadsafe-memvfs".as_ptr())
+        };
         let connection = Self(db);
         assert_eq!(rc, SQLITE_OK, "open: {}", connection.error());
         // SAFETY: `db` is an open connection owned by `connection`.
         assert_eq!(unsafe { sqlite3_busy_timeout(db, 60_000) }, SQLITE_OK);
         connection
+    }
+
+    /// Waits up to `milliseconds` for locks held by other connections, zero failing at once.
+    pub fn set_busy_timeout(&self, milliseconds: i32) {
+        // SAFETY: the connection is open.
+        let rc = unsafe { sqlite3_busy_timeout(self.0, milliseconds) };
+        assert_eq!(rc, SQLITE_OK);
     }
 
     fn error(&self) -> String {
@@ -194,6 +204,22 @@ pub async fn readers_see_only_committed_states(
         "readers never overlapped the writers"
     );
     setup
+}
+
+/// A reader inside a transaction keeps a writer on another connection out until it commits.
+pub fn open_reader_blocks_a_writer(open: fn() -> Connection) {
+    let reader = open();
+    reader.exec("CREATE TABLE t(v INTEGER); BEGIN; SELECT count(*) FROM t;");
+    let writer = open();
+    writer.set_busy_timeout(0);
+    assert_eq!(
+        writer.try_query_row::<1>("INSERT INTO t VALUES (1)"),
+        Err(SQLITE_BUSY)
+    );
+    reader.exec("COMMIT");
+    writer.exec("INSERT INTO t VALUES (1)");
+    assert_eq!(reader.query_row("SELECT count(*) FROM t"), [1]);
+    reader.assert_integrity();
 }
 
 fn write_pairs(connection: &Connection, writer: usize, pairs: usize) {
