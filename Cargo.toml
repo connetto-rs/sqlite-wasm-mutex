@@ -23,12 +23,9 @@ rsqlite-vfs = "0.2.0"
 thiserror = { version = "2.0.21", default-features = false }
 
 [dev-dependencies]
-sqlite-wasm-rs = { git = "https://github.com/LucaCappelletti94/sqlite-wasm-rs", branch = "feat/memvfs-threadsafe", default-features = false, features = ["bindings", "threadsafe"] }
+sqlite-wasm-rs = { version = "0.7.0", features = ["wasm-bindgen"] }
 wasm-bindgen-test = "0.3.78"
 wasm-bindgen-futures = "0.4.78"
-
-[patch.crates-io]
-rsqlite-vfs = { git = "https://github.com/LucaCappelletti94/sqlite-wasm-rs", branch = "feat/memvfs-threadsafe" }
 
 [[test]]
 name = "sqlcipher"
