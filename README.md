@@ -17,6 +17,8 @@ use sqlite_wasm_rs as _;
 unsafe { sqlite_wasm_mutex::install() }.unwrap();
 ```
 
+`install()` also registers `threadsafe-memvfs`, an in-memory VFS that workers can share. It is never the default, so connections name it through the `zVfs` argument of `sqlite3_open_v2` or a `vfs=threadsafe-memvfs` URI parameter. `memvfs::MemVfsUtil` lists, removes, imports and exports its files.
+
 Workers need a nightly shared-memory build:
 
 ```sh

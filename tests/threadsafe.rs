@@ -114,7 +114,7 @@ async fn workers_share_one_serialized_connection() {
     const UPDATES: usize = 100;
 
     init();
-    // `:memory:` keeps the database off memvfs's files, so only SQLite's own mutexes are exercised.
+    // `:memory:` keeps the database off the VFS's files, so only SQLite's own mutexes are exercised.
     let shared = Arc::new(Connection::open(":memory:"));
     scenarios::create_counter(&shared);
     let workers_shared = shared.clone();
@@ -129,15 +129,24 @@ async fn workers_share_one_serialized_connection() {
     scenarios::assert_counter(&shared, WORKERS * UPDATES);
 }
 
+#[wasm_bindgen_test]
+fn open_reader_blocks_a_writer_until_it_commits() {
+    init();
+    scenarios::open_reader_blocks_a_writer(|| Connection::open("locks.db"));
+}
+
 #[cfg(feature = "sqlite3mc")]
 #[wasm_bindgen_test]
 async fn encrypted_increments_lose_no_update() {
     init();
+    // SAFETY: no connection uses SQLite3MC's VFS list while the wrapper is created.
+    let rc = unsafe { sqlite_wasm_rs::sqlite3mc_vfs_create(c"threadsafe-memvfs".as_ptr(), 0) };
+    assert_eq!(rc, SQLITE_OK);
     scenarios::concurrent_increments(
         || {
-            // The URI routes through SQLite3MC's cipher wrapper around memvfs, which holds the key.
+            // The URI routes through SQLite3MC's cipher wrapper, which holds the key.
             let connection =
-                Connection::open("file:workers-encrypted.db?vfs=multipleciphers-memvfs");
+                Connection::open("file:workers-encrypted.db?vfs=multipleciphers-threadsafe-memvfs");
             connection.exec("PRAGMA key = 'threadsafe passphrase';");
             connection
         },

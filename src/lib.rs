@@ -7,6 +7,8 @@
 
 extern crate alloc;
 
+pub mod memvfs;
+
 use alloc::alloc::{alloc, dealloc, Layout};
 use core::ffi::c_int;
 use core::hint::spin_loop;
@@ -47,12 +49,14 @@ extern "C" {
     fn sqlite3_initialize() -> c_int;
 }
 
-/// Registers the mutex with `SQLITE_CONFIG_MUTEX` and initializes SQLite.
+/// Registers the mutex with `SQLITE_CONFIG_MUTEX`, initializes SQLite and registers
+/// [`memvfs`] as `threadsafe-memvfs`.
 ///
 /// # Errors
 ///
-/// The SQLite result code when SQLite is already initialized, or when this build cannot serve a
-/// shared memory because `cfg` lacks `atomics`, as on stable rustc.
+/// The SQLite result code when SQLite is already initialized, when this build cannot serve a
+/// shared memory because `cfg` lacks `atomics`, as on stable rustc, or when the VFS registration
+/// fails.
 ///
 /// # Safety
 ///
@@ -65,9 +69,11 @@ pub unsafe fn install() -> Result<(), c_int> {
     }
     // SAFETY: the caller keeps other threads out of SQLite until initialization completes.
     match unsafe { sqlite3_initialize() } {
-        SQLITE_OK => Ok(()),
-        rc => Err(rc),
+        SQLITE_OK => {}
+        rc => return Err(rc),
     }
+    // SAFETY: SQLite is initialized, and the caller still keeps other threads out of it.
+    unsafe { memvfs::register() }
 }
 
 const SPINS_BEFORE_SLEEP: u32 = 100;
@@ -181,6 +187,7 @@ mod thread {
     use core::arch::wasm32::{memory_atomic_notify, memory_atomic_wait32};
     use core::cell::Cell;
     use core::sync::atomic::AtomicI32;
+    use core::time::Duration;
     use js_sys::{Atomics, Int32Array};
 
     #[thread_local]
@@ -220,6 +227,15 @@ mod thread {
         // SAFETY: `state` is a live, aligned atomic in the module's memory.
         unsafe { memory_atomic_notify(state.as_ptr(), 1) };
     }
+
+    /// Blocks for `duration` on a word nobody notifies. Needs [`can_block`].
+    pub(super) fn sleep(duration: Duration) {
+        let word = AtomicI32::new(0);
+        let nanoseconds = i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
+        // SAFETY: `word` is a live, aligned atomic in the module's memory, and the caller checked
+        // `can_block`.
+        unsafe { memory_atomic_wait32(word.as_ptr(), 0, nanoseconds) };
+    }
 }
 
 #[cfg(not(target_feature = "atomics"))]
@@ -249,6 +265,8 @@ mod thread {
     pub(super) fn wait(_state: &AtomicI32, _expected: i32) {}
 
     pub(super) fn wake_one(_state: &AtomicI32) {}
+
+    pub(super) fn sleep(_duration: core::time::Duration) {}
 }
 
 // SQLite numbers its static mutexes consecutively from `SQLITE_MUTEX_STATIC_MAIN`.
