@@ -4,10 +4,11 @@
 mod workers;
 
 use sqlite_wasm_rs::{
-    sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_leave, SQLITE_MUTEX_STATIC_APP2,
+    sqlite3_mutex_alloc, sqlite3_mutex_enter, sqlite3_mutex_leave, sqlite3_vfs_find,
+    SQLITE_MUTEX_STATIC_APP2,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_futures::JsFuture;
@@ -22,6 +23,24 @@ extern "C" {
     fn delay(ms: u32) -> js_sys::Promise;
 }
 
+fn init() {
+    static INIT: Once = Once::new();
+    // SAFETY: tests start workers only after this returns.
+    INIT.call_once(|| unsafe { sqlite_wasm_mutex::install() }.unwrap());
+}
+
+#[wasm_bindgen_test]
+fn main_thread_sleeps_by_spinning() {
+    init();
+    // SAFETY: `init` registered threadsafe-memvfs, which stays registered.
+    let vfs = unsafe { sqlite3_vfs_find(c"threadsafe-memvfs".as_ptr()) };
+    let before = js_sys::Date::now();
+    // SAFETY: `vfs` is live. Blocking here would throw, so the call returning proves the spin.
+    let slept = unsafe { (*vfs).xSleep.unwrap()(vfs, 20_000) };
+    assert_eq!(slept, 20_000);
+    assert!(js_sys::Date::now() - before >= 20.0);
+}
+
 #[wasm_bindgen_test]
 async fn main_thread_spins_for_a_mutex_held_by_a_worker() {
     #[derive(Default)]
@@ -30,8 +49,7 @@ async fn main_thread_spins_for_a_mutex_held_by_a_worker() {
         released: AtomicBool,
     }
 
-    // SAFETY: no worker uses SQLite yet.
-    unsafe { sqlite_wasm_mutex::install() }.unwrap();
+    init();
     let flags = Arc::new(Flags::default());
     let holder = {
         let flags = flags.clone();
